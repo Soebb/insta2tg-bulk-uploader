@@ -10,11 +10,11 @@ This branch starts a standalone Android application. The app is intended to run 
 - Embedded Python runtime with yt-dlp and a persistent app-private working directory.
 - GitHub Actions workflow which builds and uploads a debug APK artifact.
 
-The current first milestone validates the Android/Python integration and APK build. The full queue, Telegram Bot API transfer, SQLite checkpoints, backup/restore, pause/resume and media cleanup still need to be ported and tested before this app is ready for a real 6,000-link run.
+The Android engine now includes the download queue, SQLite checkpoints, database backup, pause/resume/stop controls, and temporary-media cleanup. Every Telegram upload path in the Android engine uses Telethon MTProto over HTTPS/TLS on port 443: individual photos/videos, albums, and database backups. The Android engine does not call `api.telegram.org` or use the Telegram Bot HTTP API. This transport change should still be exercised on-device with small photos, videos, mixed carousels, and backup delivery before a large production queue.
 
 ## Configuration
 
-Required: `BOT_TOKEN`, `API_ID`, `API_HASH`, `TARGET_CHAT_ID`.
+Required: `BOT_TOKEN`, `API_ID`, `API_HASH`, `TARGET_CHAT_ID`. All four are required because every Telegram operation now uses Telethon MTProto.
 
 Optional: `OWNER_ID`, `BACKUP_CHAT_ID`.
 
