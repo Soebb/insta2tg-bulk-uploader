@@ -5,7 +5,6 @@ to downloader.log so the UI can display diagnostics without requiring ADB.
 """
 import asyncio
 import hashlib
-import http.client
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -14,8 +13,6 @@ import shutil
 import sqlite3
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from telethon import TelegramClient
@@ -85,146 +82,35 @@ def db_open():
     return db
 
 
-def telegram_request(method, fields=None, files=None):
-    """Stream multipart uploads to Telegram without buffering whole media files in RAM."""
-    token = CONFIG["BOT_TOKEN"]
-    fields = fields or {}
-    files = files or {}
-    boundary = "----AndroidBulkBoundary" + hashlib.sha1(
-        ("%s-%s" % (time.time_ns(), threading.get_ident())).encode()
-    ).hexdigest()
-    boundary_bytes = boundary.encode("ascii")
-
-    field_parts = []
-    for key, value in fields.items():
-        part = (
-            b"--" + boundary_bytes + b"\r\n"
-            + ('Content-Disposition: form-data; name="%s"\r\n\r\n' % key).encode("utf-8")
-            + str(value).encode("utf-8") + b"\r\n"
-        )
-        field_parts.append(part)
-
-    file_parts = []
-    for key, file_path in files.items():
-        path = Path(file_path)
-        if not path.is_file():
-            raise FileNotFoundError("Upload file does not exist: %s" % path.name)
-        header = (
-            b"--" + boundary_bytes + b"\r\n"
-            + ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' %
-               (key, path.name.replace('"', "_"))).encode("utf-8")
-            + b"Content-Type: application/octet-stream\r\n\r\n"
-        )
-        file_parts.append((header, path))
-    closing = b"--" + boundary_bytes + b"--\r\n"
-    content_length = sum(map(len, field_parts)) + len(closing)
-    content_length += sum(len(header) + path.stat().st_size + 2 for header, path in file_parts)
-    total_bytes = content_length
-
-    for attempt in range(1, 4):
-        connection = None
-        sent_bytes = 0
-        try:
-            # Use a bounded timeout while transmitting the body, then allow
-            # Telegram much longer to return the API response on slow mobile networks.
-            connection = http.client.HTTPSConnection("api.telegram.org", timeout=180)
-            connection.putrequest("POST", "/bot%s/%s" % (token, method))
-            connection.putheader("Content-Type", "multipart/form-data; boundary=%s" % boundary)
-            connection.putheader("Content-Length", str(content_length))
-            connection.putheader("Connection", "close")
-            connection.endheaders()
-
-            def send_piece(data):
-                nonlocal sent_bytes
-                connection.send(data)
-                sent_bytes += len(data)
-
-            for part in field_parts:
-                send_piece(part)
-            for header, path in file_parts:
-                send_piece(header)
-                with path.open("rb") as stream:
-                    while True:
-                        chunk = stream.read(256 * 1024)
-                        if not chunk:
-                            break
-                        send_piece(chunk)
-                send_piece(b"\r\n")
-            send_piece(closing)
-
-            if connection.sock is not None:
-                # Uploads can finish while the Bot API/network path is still
-                # processing the media. The old 240s socket timeout caused
-                # false-negative delivery results on slower connections.
-                connection.sock.settimeout(900)
-                LOG.info("Upload body sent (%d bytes); waiting up to 15 minutes for Telegram's response.",
-                         sent_bytes)
-            response = connection.getresponse()
-            raw = response.read()
-            try:
-                payload = json.loads(raw.decode("utf-8", "replace"))
-            except Exception:
-                payload = {"ok": False, "description": "Telegram returned an unreadable response: %s" %
-                           raw[:500].decode("utf-8", "replace")}
-            if response.status >= 500 and attempt < 3:
-                LOG.warning("Telegram returned HTTP %s for %s (attempt %d/3); retrying.",
-                            response.status, method, attempt)
-                time.sleep(attempt * 3)
-                continue
-            if response.status >= 400:
-                raise RuntimeError("Telegram HTTP %s: %s" %
-                                   (response.status, payload.get("description", payload)))
-            if not payload.get("ok"):
-                params = payload.get("parameters") or {}
-                if params.get("retry_after") and attempt < 3:
-                    delay = min(int(params["retry_after"]), 30)
-                    LOG.warning("Telegram rate limit for %s; retrying after %d seconds.",
-                                method, delay)
-                    time.sleep(delay)
-                    continue
-                raise RuntimeError("Telegram API: " + str(payload.get("description", payload)))
-            return payload.get("result")
-        except (http.client.RemoteDisconnected, http.client.IncompleteRead,
-                TimeoutError, OSError, http.client.HTTPException) as exc:
-            # If the complete request body was transmitted, Telegram may already
-            # have accepted it even though its response was lost. Do not resend
-            # automatically in that ambiguous case, to avoid duplicate posts.
-            if sent_bytes >= total_bytes:
-                raise RuntimeError(
-                    "Telegram did not return a response after all %d upload bytes were sent "
-                    "(%s); delivery status is unknown. Check the destination chat before retrying."
-                    % (total_bytes, type(exc).__name__)
-                ) from exc
-            if attempt >= 3:
-                raise RuntimeError(
-                    "Telegram upload connection failed after 3 attempts (%s); "
-                    "sent %d of %d bytes. Check network stability and try again."
-                    % (type(exc).__name__, sent_bytes, total_bytes)
-                ) from exc
-            LOG.warning("Telegram connection interrupted during %s (attempt %d/3, %d/%d bytes); retrying.",
-                        method, attempt, sent_bytes, total_bytes)
-            time.sleep(attempt * 3)
-        finally:
-            if connection is not None:
-                connection.close()
-    raise RuntimeError("Telegram upload failed after retries.")
-
-
-BOT_API_UPLOAD_LIMIT = 50_000_000
-BOT_API_PHOTO_LIMIT = 10_000_000
-TELETHON_VIDEO_THRESHOLD = 20 * 1024 * 1024
 MTProto_BOT_UPLOAD_LIMIT = 2_000_000_000
 
 
-def send_telethon(item, caption, chat_id, force_document=False):
-    """Upload a local file over Telethon MTProto using Telegram's HTTPS transport."""
-    size = item["path"].stat().st_size
-    if size > MTProto_BOT_UPLOAD_LIMIT:
-        raise RuntimeError("This file is larger than the supported 2 GB MTProto bot upload limit.")
+def send_telethon(items, caption, chat_id, force_document=False):
+    """Send one file or an album exclusively through Telethon MTProto over HTTPS."""
+    if isinstance(items, dict):
+        items = [items]
+    if not items:
+        raise ValueError("No files were supplied for Telegram upload.")
+    if len(items) > 10:
+        raise ValueError("Telegram media albums can contain at most 10 files.")
+
+    total_bytes = 0
+    for item in items:
+        path = item["path"]
+        if not path.is_file():
+            raise FileNotFoundError("Upload file does not exist: %s" % path.name)
+        size = path.stat().st_size
+        if size > MTProto_BOT_UPLOAD_LIMIT:
+            raise RuntimeError(
+                "%s is larger than the supported 2 GB MTProto bot upload limit."
+                % path.name
+            )
+        total_bytes += size
+
     api_id = str(CONFIG.get("API_ID", "")).strip()
     api_hash = str(CONFIG.get("API_HASH", "")).strip()
     if not api_id or not api_hash:
-        raise RuntimeError("API_ID and API_HASH are required for large-file Telethon uploads.")
+        raise RuntimeError("API_ID and API_HASH are required for Telegram uploads.")
 
     session_dir = ROOT / "telethon"
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -254,90 +140,58 @@ def send_telethon(item, caption, chat_id, force_document=False):
                 percent = int(current * 100 / total)
                 if percent >= last_progress[0] + 5 or current >= total:
                     last_progress[0] = percent
-                    LOG.info("Telethon HTTPS upload: %d%% (%.1f/%.1f MB).",
-                             percent, current / 1048576.0, total / 1048576.0)
+                    LOG.info(
+                        "Telethon HTTPS upload: %d%% (%.1f/%.1f MB).",
+                        percent,
+                        current / 1048576.0,
+                        total / 1048576.0,
+                    )
 
+            paths = [str(item["path"]) for item in items]
+            is_album = len(items) > 1
             await client.send_file(
                 chat_id,
-                str(item["path"]),
+                paths if is_album else paths[0],
                 caption=(caption or "")[:1024] or None,
-                force_document=bool(force_document or not item["is_video"]),
-                supports_streaming=bool(item["is_video"] and not force_document),
+                force_document=bool(force_document),
+                supports_streaming=bool(
+                    not force_document and any(item["is_video"] for item in items)
+                ),
                 progress_callback=progress,
             )
         finally:
             await client.disconnect()
 
-    LOG.info("File exceeds the Bot API upload threshold; using Telethon MTProto over HTTPS (%.1f MB).",
-             size / 1048576.0)
+    label = "album (%d files)" % len(items) if len(items) > 1 else items[0]["path"].name
+    LOG.info(
+        "Sending %s through Telethon MTProto over HTTPS on port 443 (%.1f MB total).",
+        label,
+        total_bytes / 1048576.0,
+    )
     try:
         asyncio.run(upload())
     except Exception as exc:
-        raise RuntimeError("Telethon HTTPS MTProto upload failed (%s): %s" %
-                           (type(exc).__name__, exc)) from exc
+        raise RuntimeError(
+            "Telethon HTTPS MTProto upload failed (%s): %s"
+            % (type(exc).__name__, exc)
+        ) from exc
 
 
 def send_single(item, caption, chat_id, force_document=False):
-    size = item["path"].stat().st_size
-    is_video = item["is_video"]
-    # Route larger videos directly through MTProto. On slow/mobile VPN paths,
-    # avoid spending time on repeated Bot API uploads that are likely to break.
-    if is_video and size > TELETHON_VIDEO_THRESHOLD:
-        LOG.info("Video exceeds the 20 MiB direct-upload threshold; using Telethon HTTPS MTProto.")
-        return send_telethon(item, caption, chat_id, force_document=force_document)
-    if size > BOT_API_UPLOAD_LIMIT:
-        return send_telethon(item, caption, chat_id, force_document=force_document)
-
-    # Database files and other non-media payloads must be sent as documents.
-    # Bot API sendPhoto has a stricter 10 MB upload limit, so larger images
-    # are also sent as documents instead of failing a valid <=50 MB upload.
-    use_document = force_document or (not is_video and size > BOT_API_PHOTO_LIMIT)
-    method = "sendDocument" if use_document else ("sendVideo" if is_video else "sendPhoto")
-    key = "document" if use_document else ("video" if is_video else "photo")
-    fields = {"chat_id": chat_id}
-    if caption:
-        fields["caption"] = caption[:1024]
-    try:
-        return telegram_request(method, fields, {key: item["path"]})
-    except RuntimeError as exc:
-        # Only fall back when the Bot API connection broke before the full
-        # multipart body was sent. A lost response after a complete upload is
-        # deliberately NOT retried because Telegram may already have posted it.
-        if "Telegram upload connection failed after 3 attempts" not in str(exc):
-            raise
-        LOG.warning(
-            "Bot API upload repeatedly interrupted; retrying this file through Telethon HTTPS MTProto."
-        )
-        return send_telethon(item, caption, chat_id, force_document=force_document)
+    """Send a single media file or document through Telethon only."""
+    return send_telethon(
+        item,
+        caption,
+        chat_id,
+        force_document=force_document,
+    )
 
 
 def send_album(files, caption, chat_id):
-    # Albums with oversized items are sent individually, choosing the transport
-    # per file so small files still use the regular Bot API.
-    oversized = any(
-        item["path"].stat().st_size >
-        (TELETHON_VIDEO_THRESHOLD if item["is_video"] else BOT_API_PHOTO_LIMIT)
-        for item in files
-    )
-    if oversized:
-        results = []
-        for index, item in enumerate(files):
-            results.append(send_single(item, caption if index == 0 else "", chat_id))
-        return results
-
-    media = []
-    uploads = {}
-    for i, item in enumerate(files):
-        field = "file%d" % i
-        media.append({
-            "type": "video" if item["is_video"] else "photo",
-            "media": "attach://" + field,
-        })
-        uploads[field] = item["path"]
-        if i == 0 and caption:
-            media[0]["caption"] = caption[:1024]
-    return telegram_request("sendMediaGroup", {"chat_id": chat_id, "media": json.dumps(media)}, uploads)
-
+    """Send a media group through one Telethon MTProto request."""
+    if len(files) == 1:
+        return send_single(files[0], caption, chat_id)
+    return send_telethon(files, caption, chat_id)
 
 def extract_files(url, folder):
     folder.mkdir(parents=True, exist_ok=True)
