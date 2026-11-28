@@ -152,7 +152,10 @@ def send_telethon(items, caption, chat_id, force_document=False):
             await client.send_file(
                 chat_id,
                 paths if is_album else paths[0],
-                caption=(caption or "")[:1024] or None,
+                caption=(
+                    [((caption or "")[:1024])] + [""] * (len(items) - 1)
+                    if is_album else ((caption or "")[:1024] or None)
+                ),
                 force_document=bool(force_document),
                 supports_streaming=bool(
                     not force_document and any(item["is_video"] for item in items)
@@ -408,7 +411,7 @@ def start(files_dir, settings_json):
     setup_logging(ROOT)
     try:
         CONFIG = json.loads(settings_json)
-        required = ("BOT_TOKEN", "TARGET_CHAT_ID")
+        required = ("BOT_TOKEN", "API_ID", "API_HASH", "TARGET_CHAT_ID")
         missing = [x for x in required if not str(CONFIG.get(x, "")).strip()]
         if missing:
             raise ValueError("Missing settings: " + ", ".join(missing))
