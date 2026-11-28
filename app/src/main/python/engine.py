@@ -18,10 +18,7 @@ from pathlib import Path
 from telethon import TelegramClient
 from telegram_https import DC_HOSTS, TelegramHttpsConnection
 
-try:
-    import yt_dlp
-except Exception:
-    yt_dlp = None
+from downloader import extract_files, is_available as downloader_available, get_version as downloader_version
 
 ROOT = None
 LOG = logging.getLogger("instagram_bulk_android")
@@ -196,86 +193,6 @@ def send_album(files, caption, chat_id):
         return send_single(files[0], caption, chat_id)
     return send_telethon(files, caption, chat_id)
 
-def extract_files(url, folder):
-    folder.mkdir(parents=True, exist_ok=True)
-
-    def progress_hook(_status):
-        if STOP.is_set():
-            raise yt_dlp.utils.DownloadError("Download stopped by user")
-
-    options = {
-        "outtmpl": str(folder / "%(autonumber)03d-%(id)s.%(ext)s"),
-        "format": "best[height=360]/best[height=480]/best[height=720]/best[height<=360]/best[height<=480]/best[height<=720]/best",
-        "noplaylist": False, "ignoreerrors": False, "quiet": True, "no_warnings": True,
-        "retries": 10, "fragment_retries": 10, "extractor_retries": 5, "socket_timeout": 45,
-        "merge_output_format": "mp4",
-        "progress_hooks": [progress_hook],
-    }
-    info = None
-    for attempt in range(1, 4):
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=True)
-            break
-        except Exception as exc:
-            message = str(exc).lower()
-            transient = any(marker in message for marker in (
-                "ssl", "unexpected eof", "eof occurred", "remote end closed",
-                "connection reset", "connection aborted", "timed out",
-                "temporarily unavailable", "network is unreachable"
-            ))
-            if not transient or attempt >= 3 or STOP.is_set():
-                raise
-            delay = attempt * 4
-            LOG.warning("Temporary Instagram connection error (%s), retrying extraction in %d seconds (attempt %d/3).",
-                        type(exc).__name__, delay, attempt)
-            for _ in range(delay * 4):
-                if STOP.is_set():
-                    raise InterruptedError("Download stopped by user")
-                time.sleep(0.25)
-    if not info:
-        raise RuntimeError("yt-dlp returned no information for this Instagram URL.")
-    entries = info.get("entries") or [info]
-    flattened = []
-    for entry in entries:
-        if not entry:
-            continue
-        if entry.get("entries"):
-            flattened.extend([x for x in entry["entries"] if x])
-        else:
-            flattened.append(entry)
-    found = []
-    for entry in flattened:
-        candidates = []
-        for item in entry.get("requested_downloads") or []:
-            if item.get("filepath"):
-                candidates.append(Path(item["filepath"]))
-        if entry.get("filepath"):
-            candidates.append(Path(entry["filepath"]))
-        media_id = str(entry.get("id") or "")
-        if media_id:
-            candidates.extend(folder.glob("*" + media_id + ".*"))
-        path = next((p for p in candidates if p.is_file() and not p.name.endswith((".part", ".ytdl"))), None)
-        if path and path not in [x["path"] for x in found]:
-            ext = path.suffix.lower()
-            found.append({
-                "path": path,
-                "is_video": ext in (".mp4", ".m4v", ".mov", ".webm", ".mkv"),
-                "id": media_id or hashlib.sha1(str(path).encode()).hexdigest()[:12],
-            })
-    if not found:
-        for path in sorted(folder.iterdir()):
-            if path.is_file() and not path.name.endswith((".part", ".ytdl")):
-                found.append({
-                    "path": path,
-                    "is_video": path.suffix.lower() in (".mp4", ".m4v", ".mov", ".webm", ".mkv"),
-                    "id": hashlib.sha1(path.name.encode()).hexdigest()[:12],
-                })
-    if not found:
-        raise RuntimeError("yt-dlp finished but no downloaded media files were found.")
-    return found, (info.get("description") or "")
-
-
 def wait_if_paused():
     while not PAUSED.is_set():
         if STOP.is_set():
@@ -347,7 +264,7 @@ def run_queue():
                     ON CONFLICT(url) DO UPDATE SET status='processing',attempts=attempts+1,last_error=NULL,
                     updated_at=CURRENT_TIMESTAMP""", (url,))
                 db.commit()
-                media, description = extract_files(url, folder)
+                media, description = extract_files(url, folder, stop_check=STOP.is_set, log_warning=LOG.warning)
                 caption = (url + ("\n\n" + description if description else ""))[:1024]
                 LOG.info("[%d/%d] Downloaded %d media item(s).", index, len(links), len(media))
                 chunks = [media[i:i+10] for i in range(0, len(media), 10)]
@@ -415,9 +332,9 @@ def start(files_dir, settings_json):
         missing = [x for x in required if not str(CONFIG.get(x, "")).strip()]
         if missing:
             raise ValueError("Missing settings: " + ", ".join(missing))
-        if yt_dlp is None:
+        if not downloader_available():
             raise RuntimeError("yt-dlp failed to import. Check embedded Python packages.")
-        LOG.info("Downloader engine initialized. yt-dlp version: %s", yt_dlp.version.__version__)
+        LOG.info("Downloader engine initialized. yt-dlp version: %s", downloader_version())
         LOG.info("Destination chat: %s", CONFIG["TARGET_CHAT_ID"])
         if ACTIVE:
             LOG.warning("A queue is already active.")
